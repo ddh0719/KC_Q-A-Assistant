@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>保险问答项目 RAG 实现逻辑说明</title>
+  <style>
+    body {
+      font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+      line-height: 1.65;
+      margin: 24px;
+      color: #1f2937;
+      background: #f8fafc;
+    }
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      background: #ffffff;
+      padding: 24px 28px;
+      border-radius: 12px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+    h1, h2, h3 {
+      color: #0f172a;
+    }
+    .card {
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 12px 0;
+      background: #fcfdff;
+    }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 6px;
+      font-family: Consolas, "Courier New", monospace;
+    }
+    ul {
+      padding-left: 20px;
+    }
+    .small {
+      font-size: 13px;
+      color: #475569;
+    }
+    .svg-wrap {
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      background: #ffffff;
+      padding: 12px;
+      overflow-x: auto;
+    }
+  </style>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "default" });
+  </script>
+</head>
+<body>
+  <div class="container">
+    <h1>保险问答项目：RAG 实现逻辑说明</h1>
+    <p>
+      这份文档基于当前项目代码梳理，重点回答：
+      <strong>RAG 逻辑是什么</strong>、<strong>在 qwen_agent 中由哪些代码实现</strong>。
+    </p>
+
+    <h2>1. 入口代码逻辑（insurance_qa_gui_agent.py）</h2>
+    <div class="card">
+      <ul>
+        <li><code>collect_docs_files()</code>：扫描 <code>./docs</code> 目录，把本地文件路径收集成列表。</li>
+        <li><code>init_agent_service()</code>：构造 LLM 配置、系统提示词，并创建 <code>Assistant(..., files=files)</code>。</li>
+        <li><code>app_gui()</code>：启动 <code>WebUI(bot).run()</code>，进入可视化问答。</li>
+        <li><code>app_tui()</code>：终端问答模式，本质同样调用 <code>bot.run(messages=...)</code>。</li>
+      </ul>
+      <p class="small">
+        关键点：<code>files=collect_docs_files('./docs')</code> 这一步把知识库文件交给 Agent，后续 RAG 才能检索到内容。
+      </p>
+    </div>
+
+    <h2>2. RAG 总体链路（Mermaid）</h2>
+    <div class="mermaid">
+flowchart TD
+    A["用户问题"] --> B["insurance_qa_gui_agent.py: bot.run(messages)"]
+    B --> C["Assistant._run"]
+    C --> D["Assistant._prepend_knowledge_prompt"]
+    D --> E["Memory.run"]
+    E --> F["Memory.get_rag_files: 系统文件 + 会话文件"]
+    F --> G{"是否存在可解析文档"}
+    G -- "否" --> H["返回空知识"]
+    G -- "是" --> I["构建检索query（可选关键词增强）"]
+    I --> J["Retrieval.call"]
+    J --> K["DocParser 解析文档"]
+    K --> L["SearchTool 检索相关片段"]
+    L --> M["返回检索结果 JSON"]
+    M --> N["Assistant 格式化为知识提示词"]
+    N --> O["拼接进 system prompt"]
+    O --> P["FnCallAgent._run 调用 LLM 生成回答"]
+    H --> P
+    </div>
+
+    <h2>3. qwen_agent 中 RAG 的关键实现点</h2>
+
+    <h3>3.1 入口层：Assistant 负责把“检索结果”注入提示词</h3>
+    <div class="card">
+      <ul>
+        <li><code>qwen_agent/agents/assistant.py</code></li>
+        <li><code>Assistant._run()</code> 先调用 <code>_prepend_knowledge_prompt()</code>，再走父类对话/工具流程。</li>
+        <li><code>_prepend_knowledge_prompt()</code> 中通过 <code>self.mem.run(...)</code> 获取检索内容。</li>
+        <li>检索结果经 <code>format_knowledge_to_source_and_content()</code> 转为“来源 + 片段”，拼到 system prompt。</li>
+      </ul>
+    </div>
+
+    <h3>3.2 记忆层：Memory 负责“选文件 + 构造检索query + 调retrieval工具”</h3>
+    <div class="card">
+      <ul>
+        <li><code>qwen_agent/memory/memory.py</code></li>
+        <li><code>get_rag_files()</code>：合并系统文件（初始化传入）和会话文件，过滤可解析类型。</li>
+        <li><code>_run()</code>：读取最后一条用户问题作为 query；可选走 <code>rag_keygen_strategy</code> 生成关键词。</li>
+        <li>调用 <code>self.function_map['retrieval'].call({'query': query, 'files': rag_files})</code> 完成检索。</li>
+      </ul>
+    </div>
+
+    <h3>3.3 工具层：Retrieval 负责“解析文档 + 执行搜索”</h3>
+    <div class="card">
+      <ul>
+        <li><code>qwen_agent/tools/retrieval.py</code></li>
+        <li><code>Retrieval.call()</code> 分两步：先 <code>DocParser</code> 解析文件，再走 searcher 检索。</li>
+        <li>searcher 来源：<code>keyword_search</code>、<code>front_page_search</code>、<code>vector_search</code>，多路时使用 <code>HybridSearch</code>。</li>
+        <li>最终返回相关片段列表给 Memory，再回到 Assistant 注入上下文。</li>
+      </ul>
+    </div>
+
+    <h3>3.4 调度层：FnCallAgent 负责对话主循环</h3>
+    <div class="card">
+      <ul>
+        <li><code>qwen_agent/agents/fncall_agent.py</code></li>
+        <li>初始化时创建 <code>self.mem = Memory(llm=..., files=files, ...)</code>，因此 <code>Assistant(files=...)</code> 能进入 RAG。</li>
+        <li>主循环中调用 LLM，若触发函数工具再继续工具调用；无工具调用则输出最终回答。</li>
+      </ul>
+    </div>
+
+    <h2>4. “RAG实现”结构图（SVG）</h2>
+    <div class="svg-wrap">
+      <svg width="1040" height="420" viewBox="0 0 1040 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RAG实现结构图">
+        <defs>
+          <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+            <path d="M0,0 L0,6 L9,3 z" fill="#334155"/>
+          </marker>
+          <style>
+            .box { fill: #f8fafc; stroke: #334155; stroke-width: 1.3; rx: 8; ry: 8; }
+            .title { font: 600 14px 'Microsoft YaHei', Arial; fill: #0f172a; }
+            .text { font: 12px 'Microsoft YaHei', Arial; fill: #1f2937; }
+            .line { stroke: #334155; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+          </style>
+        </defs>
+
+        <rect class="box" x="30" y="30" width="220" height="105"/>
+        <text class="title" x="44" y="54">入口层</text>
+        <text class="text" x="44" y="78">insurance_qa_gui_agent.py</text>
+        <text class="text" x="44" y="98">init_agent_service()</text>
+        <text class="text" x="44" y="118">Assistant(files=docs)</text>
+
+        <rect class="box" x="290" y="30" width="230" height="105"/>
+        <text class="title" x="304" y="54">Agent增强层</text>
+        <text class="text" x="304" y="78">qwen_agent/agents/assistant.py</text>
+        <text class="text" x="304" y="98">_prepend_knowledge_prompt()</text>
+        <text class="text" x="304" y="118">self.mem.run(...)</text>
+
+        <rect class="box" x="560" y="30" width="230" height="105"/>
+        <text class="title" x="574" y="54">记忆/RAG调度层</text>
+        <text class="text" x="574" y="78">qwen_agent/memory/memory.py</text>
+        <text class="text" x="574" y="98">get_rag_files()</text>
+        <text class="text" x="574" y="118">retrieval.call(query, files)</text>
+
+        <rect class="box" x="810" y="30" width="200" height="105"/>
+        <text class="title" x="824" y="54">检索执行层</text>
+        <text class="text" x="824" y="78">qwen_agent/tools/retrieval.py</text>
+        <text class="text" x="824" y="98">DocParser + Searcher</text>
+        <text class="text" x="824" y="118">返回相关片段</text>
+
+        <path class="line" d="M250 84 L290 84"/>
+        <path class="line" d="M520 84 L560 84"/>
+        <path class="line" d="M790 84 L810 84"/>
+
+        <rect class="box" x="250" y="210" width="540" height="150"/>
+        <text class="title" x="266" y="236">回答生成阶段</text>
+        <text class="text" x="266" y="262">1) Assistant将检索结果格式化为“知识库片段”</text>
+        <text class="text" x="266" y="286">2) 拼接到system prompt（来源 + 内容）</text>
+        <text class="text" x="266" y="310">3) FnCallAgent._run 调用 LLM 生成最终回答</text>
+        <text class="text" x="266" y="334">4) 如果模型触发工具调用，则继续循环；否则结束</text>
+
+        <path class="line" d="M910 135 L910 190 L640 190 L640 210"/>
+      </svg>
+    </div>
+
+    <h2>5. 一句话结论</h2>
+    <div class="card">
+      <p>
+        本项目的 RAG 不是在业务脚本里手写检索流程，而是通过 <code>Assistant(files=...)</code> 自动接入
+        <code>Memory + Retrieval</code> 管线：先从文档检索证据，再把证据注入系统提示，最后由 LLM 生成回答。
+      </p>
+    </div>
+  </div>
+</body>
+</html>

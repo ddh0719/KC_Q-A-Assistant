@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>qwen-agent-multi-files.py 代码逻辑与 RAG 解析</title>
+  <style>
+    body {
+      margin: 24px;
+      background: #f8fafc;
+      color: #0f172a;
+      font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+      line-height: 1.7;
+    }
+    .container {
+      max-width: 1140px;
+      margin: 0 auto;
+      background: #fff;
+      border-radius: 12px;
+      padding: 24px 28px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+    h1, h2, h3 { color: #0b1b3a; }
+    .card {
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 12px 0;
+      background: #fcfdff;
+    }
+    code {
+      background: #f1f5f9;
+      border-radius: 6px;
+      padding: 2px 6px;
+      font-family: Consolas, "Courier New", monospace;
+    }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-size: 13px;
+    }
+    .warn {
+      border-left: 4px solid #f59e0b;
+      background: #fffbeb;
+      padding: 10px 12px;
+      border-radius: 8px;
+    }
+    .svg-wrap {
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px;
+      overflow-x: auto;
+      background: #fff;
+    }
+    .small { color: #475569; font-size: 13px; }
+  </style>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "default" });
+  </script>
+</head>
+<body>
+  <div class="container">
+    <h1>`qwen-agent-multi-files.py` 代码逻辑与 RAG 实现说明</h1>
+
+    <h2>1. 这段脚本整体在做什么</h2>
+    <div class="card">
+      <ul>
+        <li>注册一个自定义工具 <code>my_image_gen</code>，用于根据文本生成图片 URL。</li>
+        <li>配置 LLM（最终生效的是第二段配置：<code>deepseek-v3 + DashScope兼容接口</code>）。</li>
+        <li>读取 <code>./docs</code> 下所有文件，作为 <code>Assistant(files=...)</code> 的知识源。</li>
+        <li>用固定问题 <code>介绍下雇主责任险</code> 调用 <code>bot.run(messages=...)</code> 并流式打印回答。</li>
+      </ul>
+    </div>
+
+    <h2>2. RAG 在这个脚本里的实现步骤</h2>
+    <div class="mermaid">
+flowchart TD
+    A["读取 docs 文件列表"] --> B["Assistant(files=files) 初始化"]
+    B --> C["用户问题进入 bot.run(messages)"]
+    C --> D["Assistant._prepend_knowledge_prompt"]
+    D --> E["Memory.run 执行文档检索"]
+    E --> F["retrieval 工具: 解析文档 + 搜索片段"]
+    F --> G["返回知识片段(JSON)"]
+    G --> H["Assistant 拼接知识到 system prompt"]
+    H --> I["FnCallAgent 调 LLM 生成最终回答"]
+    </div>
+
+    <h2>3. RAG 的原理（结合本项目）</h2>
+    <div class="card">
+      <ol>
+        <li><strong>检索前置</strong>：先拿用户问题去文档里找相关片段，而不是让模型“凭记忆”直接答。</li>
+        <li><strong>证据注入</strong>：把召回内容拼接成知识上下文，插入 system prompt。</li>
+        <li><strong>受控生成</strong>：LLM 在“问题 + 检索证据”条件下生成答案，降低幻觉。</li>
+      </ol>
+      <p class="small">所以本质是：<code>Retrieve</code>（检索） + <code>Augment</code>（增强上下文） + <code>Generate</code>（生成）。</p>
+    </div>
+
+    <h2>4. 具体调用了哪些 qwen_agent 工具</h2>
+    <div class="card">
+      <ul>
+        <li><code>retrieval</code>（核心 RAG 工具）：负责文档解析 + 相关片段检索。</li>
+        <li><code>doc_parser</code>（Memory 初始化时一并注册）：用于文档解析能力。</li>
+        <li><code>keyword_search/front_page_search/vector_search/hybrid_search</code>：作为 retrieval 内部检索器。</li>
+      </ul>
+      <p class="small">
+        你脚本中的 <code>my_image_gen</code> 是业务自定义工具，会加入函数调用候选；
+        但这次提问“介绍下雇主责任险”主要会触发文档问答链路，核心仍是 RAG 检索工具。
+      </p>
+    </div>
+
+    <h2>5. 关键实现代码是什么（文件与职责）</h2>
+
+    <h3>5.1 你的业务入口脚本</h3>
+    <pre>
+# qwen-agent-multi-files.py（核心片段）
+files = [...]  # 从 ./docs 收集
+bot = Assistant(llm=llm_cfg, system_message=system_instruction, function_list=tools, files=files)
+messages.append({'role': 'user', 'content': query})
+for response in bot.run(messages=messages):
+    print(...)
+    </pre>
+
+    <h3>5.2 Assistant 触发“知识注入”</h3>
+    <pre>
+# qwen_agent/agents/assistant.py（核心逻辑）
+def _run(...):
+    new_messages = self._prepend_knowledge_prompt(messages=messages, ...)
+    return super()._run(messages=new_messages, ...)
+
+def _prepend_knowledge_prompt(...):
+    *_, last = self.mem.run(messages=messages, ...)
+    knowledge = last[-1][CONTENT]
+    # 把检索结果格式化后拼进 system prompt
+    </pre>
+
+    <h3>5.3 Memory 执行 RAG 调度</h3>
+    <pre>
+# qwen_agent/memory/memory.py（核心逻辑）
+def _run(...):
+    rag_files = self.get_rag_files(messages)
+    query = 最后一条用户问题
+    content = self.function_map['retrieval'].call({'query': query, 'files': rag_files}, ...)
+    yield [Message(role=ASSISTANT, content=content, name='memory')]
+    </pre>
+
+    <h3>5.4 Retrieval 真正检索</h3>
+    <pre>
+# qwen_agent/tools/retrieval.py（核心逻辑）
+def call(self, params, **kwargs):
+    records = [DocParser().call({'url': file}) for file in files]
+    return self.search.call({'query': query}, docs=[Record(**rec) for rec in records], **kwargs)
+    </pre>
+
+    <h2>6. RAG 模块结构图（SVG）</h2>
+    <div class="svg-wrap">
+      <svg width="1080" height="460" viewBox="0 0 1080 460" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RAG模块结构图">
+        <defs>
+          <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+            <path d="M0,0 L0,6 L9,3 z" fill="#334155"/>
+          </marker>
+          <style>
+            .b { fill: #f8fafc; stroke: #334155; stroke-width: 1.3; rx: 8; ry: 8; }
+            .t1 { font: 600 14px 'Microsoft YaHei', Arial; fill: #0f172a; }
+            .t2 { font: 12px 'Microsoft YaHei', Arial; fill: #1f2937; }
+            .l { stroke: #334155; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+          </style>
+        </defs>
+
+        <rect class="b" x="30" y="30" width="260" height="120"/>
+        <text class="t1" x="44" y="56">业务脚本层</text>
+        <text class="t2" x="44" y="82">qwen-agent-multi-files.py</text>
+        <text class="t2" x="44" y="104">Assistant(..., files=docs)</text>
+        <text class="t2" x="44" y="126">bot.run(messages)</text>
+
+        <rect class="b" x="320" y="30" width="250" height="120"/>
+        <text class="t1" x="334" y="56">Assistant 层</text>
+        <text class="t2" x="334" y="82">_prepend_knowledge_prompt()</text>
+        <text class="t2" x="334" y="104">mem.run() 获取检索证据</text>
+        <text class="t2" x="334" y="126">拼接知识到系统提示词</text>
+
+        <rect class="b" x="600" y="30" width="220" height="120"/>
+        <text class="t1" x="614" y="56">Memory 层</text>
+        <text class="t2" x="614" y="82">get_rag_files()</text>
+        <text class="t2" x="614" y="104">构造 query</text>
+        <text class="t2" x="614" y="126">调用 retrieval 工具</text>
+
+        <rect class="b" x="850" y="30" width="200" height="120"/>
+        <text class="t1" x="864" y="56">Retrieval 层</text>
+        <text class="t2" x="864" y="82">DocParser 解析</text>
+        <text class="t2" x="864" y="104">Searcher 检索</text>
+        <text class="t2" x="864" y="126">返回相关片段</text>
+
+        <path class="l" d="M290 90 L320 90"/>
+        <path class="l" d="M570 90 L600 90"/>
+        <path class="l" d="M820 90 L850 90"/>
+
+        <rect class="b" x="250" y="220" width="620" height="180"/>
+        <text class="t1" x="266" y="248">生成阶段（FnCallAgent / LLM）</text>
+        <text class="t2" x="266" y="276">1) Assistant 注入检索证据</text>
+        <text class="t2" x="266" y="302">2) FnCallAgent 组织消息并调用 LLM</text>
+        <text class="t2" x="266" y="328">3) LLM 输出答案（必要时继续函数调用循环）</text>
+        <text class="t2" x="266" y="354">4) 最终返回流式回复给业务脚本打印</text>
+
+        <path class="l" d="M950 150 L950 200 L760 200 L760 220"/>
+      </svg>
+    </div>
+
+    <h2>7. 代码里的一个注意点</h2>
+    <div class="warn">
+      你在脚本里判断了 <code>hasattr(bot, 'retriever')</code> 并调用 <code>bot.retriever.retrieve(query)</code>。
+      按当前 qwen_agent 的实现，`Assistant` 默认并没有这个 `retriever` 属性，RAG 是通过 <code>mem.run() + retrieval tool</code> 隐式执行的。
+      所以这段打印“召回文档”的代码大概率不会生效，但不影响主链路问答。
+    </div>
+  </div>
+</body>
+</html>
